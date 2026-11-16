@@ -14,7 +14,9 @@
     <application
         android:name=".NbtToolApp"
         android:allowBackup="true"
-        android:label="NBT Tool"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:label="NBTForge"
         android:theme="@style/Theme.AppCompat.Light"
         android:requestLegacyExternalStorage="true">
 

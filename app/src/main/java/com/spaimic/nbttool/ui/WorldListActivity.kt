@@ -137,7 +137,7 @@ class WorldListActivity : AppCompatActivity() {
         }
         android.app.AlertDialog.Builder(this)
             .setTitle("Rename local world")
-            .setMessage("This changes only the name shown in NBT Editor. The level.dat world name will not be changed.")
+            .setMessage("This changes only the name shown in NBTForge. The level.dat world name will not be changed.")
             .setView(input)
             .setPositiveButton("Rename") { _, _ ->
                 try {
