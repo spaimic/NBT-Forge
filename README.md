@@ -4,7 +4,7 @@ A Minecraft Bedrock Edition world and NBT editor for Android. It opens worlds
 through [Shizuku](https://shizuku.rikka.app/), so it can read and write the
 sandboxed `Android/data` world folders without root.
 
-Package: `com.spaimic.nbttool` · Current build: **253**
+Package: `com.spaimic.nbttool` · Current build: **254**
 
 > ⚠️ **Back up your worlds.** This app edits LevelDB data directly. Use the
 > built-in **Backup Worlds** feature before any edit, and avoid heavy bulk
@@ -49,7 +49,10 @@ home screen several times to enable it.
   - 🧱 Block editor on the map: zoom to 34× or more for a per-block grid; tap a block to see/edit it (Y ±1 with hold-to-repeat, "Hide air blocks")
   - 🔍 Zoom from 1× to 42×
   - 🏷️ Tap an entity or tile-entity icon to open its LevelDB record (at 34×+ the block dialog lists the ones on that block)
-  - ↶ Undo / redo for block edits made from the map
+  - ↶ Undo / redo for edits made from the map (block edits, area fill/replace, entity move/delete); the history is saved on disk and survives closing the map
+  - 🔎 Find blocks, entities and tile entities (also by what is inside chests / custom names); results are ringed on the map and listed nearest first
+  - 🧱 Fill / Replace blocks in the selection (with a match count before applying)
+  - 🐄 Long-press an entity icon to move or delete the entity
 - 🌍 3D Chunk Viewer across all dimensions (face culling + greedy meshing)
 - 📷 Take a picture of the entire map
 

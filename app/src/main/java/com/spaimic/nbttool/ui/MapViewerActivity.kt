@@ -27,6 +27,15 @@ import androidx.drawerlayout.widget.DrawerLayout
 import com.spaimic.nbttool.chunk.ChunkScanner
 import com.spaimic.nbttool.chunk.ChunkClipboard
 import com.spaimic.nbttool.chunk.ChunkTransfer
+import com.spaimic.nbttool.chunk.AreaEditor
+import com.spaimic.nbttool.chunk.EntityEditor
+import com.spaimic.nbttool.chunk.HistoryApplier
+import com.spaimic.nbttool.chunk.HistoryMeta
+import com.spaimic.nbttool.chunk.HistoryStore
+import com.spaimic.nbttool.chunk.KeyChange
+import com.spaimic.nbttool.chunk.KeyStore
+import com.spaimic.nbttool.chunk.SearchHit
+import com.spaimic.nbttool.chunk.WorldSearch
 import com.spaimic.nbttool.nbt.NbtIO
 import com.spaimic.nbttool.nbt.NbtTag
 import com.spaimic.nbttool.shizuku.LevelDbBridge
@@ -214,8 +223,11 @@ class MapViewerActivity : AppCompatActivity() {
         mapOptionsPanel.addView(mapActionRow(R.drawable.map, "Go to X / Z") { showGoToDialog() })
         mapOptionsPanel.addView(mapActionRow(R.drawable.locator_6, "Locators") { showLocatorList() })
         mapOptionsPanel.addView(mapActionRow(R.drawable.grid, "View at Y Level") { showYLevelDialog() })
-        mapOptionsPanel.addView(mapActionRow(R.drawable.grid, "Undo Block Edit") { applyBlockHistory(true) {} })
-        mapOptionsPanel.addView(mapActionRow(R.drawable.grid, "Redo Block Edit") { applyBlockHistory(false) {} })
+        mapOptionsPanel.addView(mapActionRow(R.drawable.search, "Find Blocks / Entities…") { showFinderDialog() })
+        mapOptionsPanel.addView(mapActionRow(R.drawable.search, "Last Find Results") { showFinderResults() })
+        mapOptionsPanel.addView(mapActionRow(R.drawable.search, "Clear Find Results") { clearFinderResults() })
+        mapOptionsPanel.addView(mapActionRow(R.drawable.grid, "Undo Last Edit") { applyBlockHistory(true) {} })
+        mapOptionsPanel.addView(mapActionRow(R.drawable.grid, "Redo Last Edit") { applyBlockHistory(false) {} })
         mapOptionsPanel.addView(mapActionRow(R.drawable.grid, "Loading Stats") { showLoadingStats() })
         mapOptionsPanel.addView(mapActionRow(R.drawable.camera, "Take Entire Map Picture") { promptWholeMapPicture() })
         mapOptionsPanel.addView(mapActionRow(R.drawable.search_diamond, "Find Diamonds Near Player") { findDiamondsNearPlayer() })
@@ -256,7 +268,16 @@ class MapViewerActivity : AppCompatActivity() {
         drawerLayout.addView(drawer, DrawerLayout.LayoutParams(dp(340), -1).apply { gravity = Gravity.LEFT })
         setContentView(drawerLayout)
 
-        mapView.onTap = { x, y, z ->
+        mapView.onTap = tap@{ x, y, z ->
+            val moving = pendingMove
+            if (moving != null) {
+                // Choosing the destination for an entity move.
+                pendingMove = null
+                mapView.markerTapsEnabled = true
+                showInfo(null)
+                confirmEntityMove(moving, x, z)
+                return@tap
+            }
             infoIsLoading = false
             showInfo("X: $x\nY: $y\nZ: $z\nBiome: ${biomeNameAt(x, z)}")
             // Zoomed in far enough for the per-block grid: tapping a cell edits that block.
@@ -264,6 +285,7 @@ class MapViewerActivity : AppCompatActivity() {
         }
         mapView.onLocatorTap = { showLocatorInfo(it) }
         mapView.onMarkerTap = { handleMarkerTap(it) }
+        mapView.onMarkerLongPress = { handleMarkerLongPress(it) }
         locatorsList.clear()
         locatorsList.addAll(Locators.load(this, worldDir.name))
         refreshLocatorsOnMap()
@@ -1180,24 +1202,53 @@ class MapViewerActivity : AppCompatActivity() {
     // Undo / redo for block edits made from the map's block editor
     // ------------------------------------------------------------------
 
-    private class BlockEditRecord(
-        val description: String,
-        val chunkX: Int, val chunkZ: Int,
-        val subKey: ByteArray, val oldSub: ByteArray?, val newSub: ByteArray,
-        val dataKey: ByteArray?, val oldData: ByteArray?, val newData: ByteArray?
-    )
+    /** Undo/redo history, kept on disk per world so it survives closing the map. */
+    private val history: HistoryStore by lazy {
+        HistoryStore(File(filesDir, "undo/" + worldDir.name.replace(Regex("[^A-Za-z0-9._-]"), "_")))
+    }
 
-    private val blockUndo = ArrayList<BlockEditRecord>()
-    private val blockRedo = ArrayList<BlockEditRecord>()
+    private fun dbStore(bridge: LevelDbBridge): KeyStore = object : KeyStore {
+        override fun read(key: ByteArray): ByteArray? = bridge.read(key)
+        override fun write(entries: Collection<Pair<ByteArray, ByteArray>>) { if (entries.isNotEmpty()) bridge.writeBatch(entries) }
+        override fun delete(key: ByteArray) { bridge.delete(key) }
+    }
 
-    private fun sameBytes(a: ByteArray?, b: ByteArray?): Boolean =
-        (a == null && b == null) || (a != null && b != null && a.contentEquals(b))
+    /** Re-reads every chunk an edit touched (and the icons, if entities changed) so the map matches. */
+    private fun refreshAfterEdit(meta: HistoryMeta) {
+        if (meta.refreshAll) {
+            synchronized(loadingChunks) { loadedChunks.clear() }
+            synchronized(layerRequested) { layerRequested.clear() }
+            synchronized(biomeRequested) { biomeRequested.clear() }
+            mapView.refreshVisibleChunks()
+        } else if (meta.chunks.isNotEmpty()) {
+            reloadChunksOnMap(meta.chunks)
+        }
+        if (meta.touchesEntities) reloadMarkers()
+    }
 
-    /** Undoes (or redoes) the most recent block edit; [after] runs on the UI thread when it is done. */
+    private fun reloadChunksOnMap(list: Collection<Pair<Int, Int>>) {
+        synchronized(loadingChunks) { loadedChunks.removeAll(list.toSet()) }
+        synchronized(layerRequested) { layerRequested.removeAll(list.toSet()) }
+        synchronized(biomeRequested) { biomeRequested.removeAll(list.toSet()) }
+        mapView.dropChunks(list)
+    }
+
+    /** Forgets all entity/tile-entity icons and loads them again for the visible chunks. */
+    private fun reloadMarkers() {
+        synchronized(markerLock) {
+            loadedEntityMarkers.clear()
+            loadedBlockEntityMarkers.clear()
+        }
+        markersRequested.clear()
+        mapView.entityMarkers = emptyList()
+        mapView.blockEntityMarkers = emptyList()
+        mapView.requestVisibleAgain()
+    }
+
+    /** Undoes (or redoes) the most recent edit of any kind; [after] runs on the UI thread when it is done. */
     private fun applyBlockHistory(undo: Boolean, after: () -> Unit) {
-        val stack = if (undo) blockUndo else blockRedo
-        val rec = stack.lastOrNull()
-        if (rec == null) {
+        val meta = if (undo) history.peekUndo() else history.peekRedo()
+        if (meta == null) {
             Toast.makeText(this, if (undo) "Nothing to undo" else "Nothing to redo", Toast.LENGTH_SHORT).show()
             return
         }
@@ -1206,43 +1257,30 @@ class MapViewerActivity : AppCompatActivity() {
         fun performRestore() {
             Thread({
                 try {
-                    val target = if (undo) rec.oldSub else rec.newSub
-                    val writes = ArrayList<Pair<ByteArray, ByteArray>>()
-                    if (target != null) writes.add(rec.subKey to target)
-                    if (rec.dataKey != null) {
-                        val d = if (undo) rec.oldData else rec.newData
-                        if (d != null) writes.add(rec.dataKey to d)
-                    }
-                    bridge.writeBatch(writes)
-                    if (target == null) bridge.delete(rec.subKey)
+                    HistoryApplier.apply(history, meta, undo, dbStore(bridge))
                     runOnUiThread {
-                        stack.remove(rec)
-                        (if (undo) blockRedo else blockUndo).add(rec)
-                        reloadChunkOnMap(rec.chunkX, rec.chunkZ)
-                        Toast.makeText(this, "$verb: ${rec.description}", Toast.LENGTH_SHORT).show()
+                        refreshAfterEdit(meta)
+                        Toast.makeText(this, "$verb: ${meta.description}", Toast.LENGTH_SHORT).show()
                         after()
                     }
                 } catch (e: Throwable) {
                     runOnUiThread { showErrorDialog(this, "$verb failed", e) }
                 }
-            }, "BlockHistory").start()
+            }, "History").start()
         }
         Thread({
             try {
-                // Make sure nothing else changed this subchunk since the edit; otherwise the
+                // Make sure nothing else changed these values since the edit; otherwise the
                 // restore would silently overwrite that other change.
-                val expected = if (undo) rec.newSub else rec.oldSub
-                val current = bridge.read(rec.subKey)
-                if (sameBytes(current, expected)) {
+                if (HistoryApplier.isConsistent(history, meta, undo, dbStore(bridge))) {
                     performRestore()
                 } else {
                     runOnUiThread {
                         AlertDialog.Builder(this)
                             .setTitle("$verb anyway?")
                             .setMessage(
-                                "This 16-block section was changed by something else after the edit " +
-                                    "(\"${rec.description}\"). Continuing will overwrite those other changes in " +
-                                    "this section."
+                                "Something else changed this part of the world after the edit " +
+                                    "(\"${meta.description}\"). Continuing will overwrite those other changes."
                             )
                             .setPositiveButton(verb) { _, _ -> performRestore() }
                             .setNegativeButton("Cancel", null)
@@ -1252,7 +1290,7 @@ class MapViewerActivity : AppCompatActivity() {
             } catch (e: Throwable) {
                 runOnUiThread { showErrorDialog(this, "$verb failed", e) }
             }
-        }, "BlockHistoryCheck").start()
+        }, "HistoryCheck").start()
     }
 
     // ------------------------------------------------------------------
@@ -1437,10 +1475,10 @@ class MapViewerActivity : AppCompatActivity() {
         val undoBtn = Button(this).apply { text = "↶ Undo" }
         val redoBtn = Button(this).apply { text = "↷ Redo" }
         fun updateHistoryButtons() {
-            undoBtn.text = "↶ Undo (${blockUndo.size})"
-            undoBtn.isEnabled = blockUndo.isNotEmpty()
-            redoBtn.text = "↷ Redo (${blockRedo.size})"
-            redoBtn.isEnabled = blockRedo.isNotEmpty()
+            undoBtn.text = "↶ Undo (${history.undoCount()})"
+            undoBtn.isEnabled = history.undoCount() > 0
+            redoBtn.text = "↷ Redo (${history.redoCount()})"
+            redoBtn.isEnabled = history.redoCount() > 0
         }
         fun refreshFromDb() {
             Thread({
@@ -1572,21 +1610,19 @@ class MapViewerActivity : AppCompatActivity() {
                             }
                             bridge.writeBatch(writes)
                             subs[sy] = updated
-                            val record = BlockEditRecord(
-                                "Y $yy: $oldName → $finalName at X $worldX, Z $worldZ",
-                                chunkX, chunkZ,
-                                com.spaimic.nbttool.chunk.ChunkKeys.subChunkKey(chunkX, chunkZ, sy, dim),
-                                oldSub, updated, recDataKey, recOldData, recNewData
-                            )
+                            val entry = history.beginEntry("Y $yy: $oldName → $finalName at X $worldX, Z $worldZ")
+                            entry.add(KeyChange(
+                                com.spaimic.nbttool.chunk.ChunkKeys.subChunkKey(chunkX, chunkZ, sy, dim), oldSub, updated
+                            ))
+                            if (recDataKey != null) entry.add(KeyChange(recDataKey, recOldData, recNewData))
+                            entry.addChunk(chunkX, chunkZ)
+                            entry.commit()
                             runOnUiThread {
-                                blockUndo.add(record)
-                                if (blockUndo.size > 200) blockUndo.removeAt(0)
-                                blockRedo.clear()
                                 updateHistoryButtons()
                                 reloadColumn()
                                 refreshUi()
                                 Toast.makeText(this, "Set Y $yy to $finalName", Toast.LENGTH_SHORT).show()
-                                reloadChunkOnMap(chunkX, chunkZ)
+                                reloadChunksOnMap(listOf(chunkX to chunkZ))
                             }
                         } catch (e: Throwable) {
                             runOnUiThread { showErrorDialog(this, "Could not edit block", e) }
@@ -1630,6 +1666,7 @@ class MapViewerActivity : AppCompatActivity() {
         if (mapView.selection != null) {
             options.add("📸 Selection: Take Picture of Map")
             options.add("📦 Selection: Export as .mcstructure")
+            options.add("🧱 Selection: Fill / Replace Blocks…")
             if (ExperimentMode.isEnabled(this)) {
                 options.add("🗑️ Selection: Delete Area")
             }
@@ -1669,6 +1706,7 @@ class MapViewerActivity : AppCompatActivity() {
                     }
                     "📸 Selection: Take Picture of Map" -> promptSelectionPicture()
                     "📦 Selection: Export as .mcstructure" -> promptExportMcStructure()
+                    "🧱 Selection: Fill / Replace Blocks…" -> promptAreaEdit()
                     "🗑️ Selection: Delete Area" -> promptDeleteSelection()
                     "❌ Clear Selection" -> mapView.clearSelection()
                 }
@@ -2196,6 +2234,490 @@ class MapViewerActivity : AppCompatActivity() {
             }
         }
         throw java.io.IOException("Could not save PNG to Download or Pictures", lastError)
+    }
+
+    // ------------------------------------------------------------------
+    // Fill / replace blocks in the selection
+    // ------------------------------------------------------------------
+
+    private val areaEditMaxSize = 512
+
+    private fun promptAreaEdit() {
+        val sel = mapView.selection ?: return
+        if (sel.width > areaEditMaxSize || sel.height > areaEditMaxSize) {
+            AlertDialog.Builder(this)
+                .setTitle("Selection too large")
+                .setMessage("Fill / Replace works on selections up to $areaEditMaxSize × $areaEditMaxSize blocks. " +
+                    "This one is ${sel.width} × ${sel.height}; shrink it and try again.")
+                .setPositiveButton("OK", null)
+                .show()
+            return
+        }
+        val dim = selectedDbDimension()
+        val worldMinY = if (dim == 0) -64 else 0
+        val worldMaxY = when (dim) { 0 -> 319; 1 -> 127; else -> 255 }
+        val modes = arrayOf(
+            "Replace a specific block",
+            "Replace all non-air blocks",
+            "Fill air only",
+            "Fill everything (replaces all blocks)"
+        )
+        val group = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
+        modes.forEachIndexed { i, label ->
+            group.addView(RadioButton(this).apply { text = label; id = 1000 + i })
+        }
+        group.check(1000)
+        val findInput = EditText(this).apply { hint = "Block to replace, e.g. stone"; setSingleLine() }
+        val withInput = EditText(this).apply { hint = "New block, e.g. minecraft:dirt"; setSingleLine() }
+        val yMin = numberInput("Lowest Y", worldMinY)
+        val yMax = numberInput("Highest Y", worldMaxY)
+        group.setOnCheckedChangeListener { _, id ->
+            findInput.isEnabled = id == 1000
+            findInput.alpha = if (id == 1000) 1f else 0.4f
+        }
+        val box = ScrollView(this).apply {
+            addView(LinearLayout(this@MapViewerActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(20), dp(8), dp(20), 0)
+                addView(TextView(context).apply {
+                    text = "Area: ${sel.width} × ${sel.height} blocks\nX ${sel.minX}..${sel.maxX}, Z ${sel.minZ}..${sel.maxZ}"
+                    setPadding(0, 0, 0, dp(8))
+                })
+                addView(group)
+                addView(findInput, LinearLayout.LayoutParams(-1, -2))
+                addView(withInput, LinearLayout.LayoutParams(-1, -2))
+                addView(yMin, LinearLayout.LayoutParams(-1, -2))
+                addView(yMax, LinearLayout.LayoutParams(-1, -2))
+                addView(TextView(context).apply {
+                    text = "New blocks get default block states. You will see how many blocks match before anything changes, and the edit can be undone."
+                    textSize = 12f
+                    setPadding(0, dp(8), 0, 0)
+                })
+            })
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Fill / Replace Blocks")
+            .setView(box)
+            .setPositiveButton("Preview") { _, _ ->
+                val lo = yMin.text.toString().trim().toIntOrNull()
+                val hi = yMax.text.toString().trim().toIntOrNull()
+                val with = withInput.text.toString().trim()
+                val find = findInput.text.toString().trim()
+                val mode = when (group.checkedRadioButtonId - 1000) {
+                    0 -> AreaEditor.Mode.REPLACE_BLOCK
+                    1 -> AreaEditor.Mode.REPLACE_NON_AIR
+                    2 -> AreaEditor.Mode.FILL_AIR
+                    else -> AreaEditor.Mode.FILL_ALL
+                }
+                when {
+                    lo == null || hi == null -> Toast.makeText(this, "Enter both Y values", Toast.LENGTH_SHORT).show()
+                    with.isEmpty() -> Toast.makeText(this, "Enter the new block", Toast.LENGTH_SHORT).show()
+                    mode == AreaEditor.Mode.REPLACE_BLOCK && find.isEmpty() ->
+                        Toast.makeText(this, "Enter the block to replace", Toast.LENGTH_SHORT).show()
+                    else -> runAreaEdit(
+                        sel.minX, sel.maxX, sel.minZ, sel.maxZ,
+                        minOf(lo, hi).coerceIn(worldMinY, worldMaxY), maxOf(lo, hi).coerceIn(worldMinY, worldMaxY),
+                        dim, mode, if (mode == AreaEditor.Mode.REPLACE_BLOCK) find else null, with, false
+                    )
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun progressDialog(title: String, cancel: java.util.concurrent.atomic.AtomicBoolean): AlertDialog {
+        val d = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage("Working…")
+            .setCancelable(false)
+            .setNegativeButton("Cancel", null)
+            .create()
+        d.show()
+        d.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
+            cancel.set(true)
+            d.setMessage("Stopping…")
+        }
+        return d
+    }
+
+    private fun runAreaEdit(
+        minX: Int, maxX: Int, minZ: Int, maxZ: Int, y0: Int, y1: Int, dim: Int,
+        mode: AreaEditor.Mode, find: String?, with: String, apply: Boolean
+    ) {
+        val bridge = LevelDbSession.bridge ?: return
+        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val dialog = progressDialog(if (apply) "Applying…" else "Counting…", cancelled)
+        Thread({
+            val store = dbStore(bridge)
+            var entry: HistoryStore.EntryWriter? = null
+            try {
+                if (apply) {
+                    val what = if (find != null) "Replace $find with $with" else "Fill with $with"
+                    entry = history.beginEntry("$what (${maxX - minX + 1}×${maxZ - minZ + 1}, Y $y0..$y1)")
+                }
+                val r = AreaEditor.run(
+                    store, dim, minX, maxX, minZ, maxZ, y0, y1, mode, find, with, apply, entry,
+                    { cancelled.get() }
+                ) { done, total -> runOnUiThread { dialog.setMessage("Chunk $done / $total") } }
+                val meta = entry?.commit()
+                runOnUiThread {
+                    dialog.dismiss()
+                    if (apply) {
+                        if (meta != null) refreshAfterEdit(meta)
+                        AlertDialog.Builder(this)
+                            .setTitle(if (cancelled.get()) "Stopped" else "Done")
+                            .setMessage("Changed ${r.changed} blocks in ${r.chunksChanged} chunk(s)." +
+                                "\nUse Undo Last Edit (Map Options or the block dialog) to revert it.")
+                            .setPositiveButton("OK", null)
+                            .show()
+                    } else if (cancelled.get()) {
+                        Toast.makeText(this, "Cancelled", Toast.LENGTH_SHORT).show()
+                    } else if (r.matched == 0L) {
+                        AlertDialog.Builder(this).setTitle("Nothing to change")
+                            .setMessage("No blocks in the area match.").setPositiveButton("OK", null).show()
+                    } else {
+                        val what = if (find != null) "$find → $with" else "→ $with"
+                        AlertDialog.Builder(this)
+                            .setTitle("Apply?")
+                            .setMessage("${r.matched} blocks match ($what) in X $minX..$maxX, Z $minZ..$maxZ, Y $y0..$y1.")
+                            .setPositiveButton("Apply") { _, _ ->
+                                runAreaEdit(minX, maxX, minZ, maxZ, y0, y1, dim, mode, find, with, true)
+                            }
+                            .setNegativeButton("Cancel", null)
+                            .show()
+                    }
+                }
+            } catch (e: Throwable) {
+                entry?.abort()
+                runOnUiThread {
+                    dialog.dismiss()
+                    showErrorDialog(this, "Fill / Replace failed", e)
+                }
+            }
+        }, "AreaEdit").start()
+    }
+
+    // ------------------------------------------------------------------
+    // Find blocks / entities / tile entities
+    // ------------------------------------------------------------------
+
+    private var finderHitsList: List<SearchHit> = emptyList()
+    private var finderCenterX = 0
+    private var finderCenterZ = 0
+
+    private fun clearFinderResults() {
+        finderHitsList = emptyList()
+        mapView.finderHits = emptyList()
+    }
+
+    private fun showFinderDialog() {
+        val dim = selectedDbDimension()
+        val worldMinY = if (dim == 0) -64 else 0
+        val worldMaxY = when (dim) { 0 -> 319; 1 -> 127; else -> 255 }
+        val typeGroup = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
+        listOf("Blocks", "Entities (mobs, items, …)", "Tile entities (chests, signs, …)").forEachIndexed { i, label ->
+            typeGroup.addView(RadioButton(this).apply { text = label; id = 2000 + i })
+        }
+        typeGroup.check(2000)
+        val query = EditText(this).apply {
+            hint = "e.g. diamond_ore, ancient_debris"
+            setSingleLine()
+        }
+        typeGroup.setOnCheckedChangeListener { _, id ->
+            query.hint = when (id - 2000) {
+                0 -> "e.g. diamond_ore, ancient_debris"
+                1 -> "e.g. villager, or a custom name"
+                else -> "e.g. chest, or an item inside: diamond"
+            }
+        }
+        val scopeGroup = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
+        val sel = mapView.selection
+        scopeGroup.addView(RadioButton(this).apply { text = "Around the map centre"; id = 3000 })
+        scopeGroup.addView(RadioButton(this).apply {
+            text = "Inside the selection"
+            id = 3001
+            isEnabled = sel != null
+        })
+        scopeGroup.check(3000)
+        val radius = numberInput("Radius in chunks (1–48)", 16)
+        val yMin = numberInput("Lowest Y (blocks only)", worldMinY)
+        val yMax = numberInput("Highest Y (blocks only)", worldMaxY)
+        val box = ScrollView(this).apply {
+            addView(LinearLayout(this@MapViewerActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(20), dp(8), dp(20), 0)
+                addView(typeGroup)
+                addView(query, LinearLayout.LayoutParams(-1, -2))
+                addView(TextView(context).apply { text = "Where to look"; setPadding(0, dp(10), 0, 0) })
+                addView(scopeGroup)
+                addView(radius, LinearLayout.LayoutParams(-1, -2))
+                addView(yMin, LinearLayout.LayoutParams(-1, -2))
+                addView(yMax, LinearLayout.LayoutParams(-1, -2))
+                addView(TextView(context).apply {
+                    text = "Separate several terms with commas. Results are limited to the nearest 3,000."
+                    textSize = 12f
+                    setPadding(0, dp(8), 0, 0)
+                })
+            })
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Find")
+            .setView(box)
+            .setPositiveButton("Search") { _, _ ->
+                val terms = WorldSearch.parseTerms(query.text.toString())
+                if (terms.isEmpty()) {
+                    Toast.makeText(this, "Enter something to search for", Toast.LENGTH_SHORT).show()
+                } else {
+                    val kind = typeGroup.checkedRadioButtonId - 2000
+                    val lo = (yMin.text.toString().trim().toIntOrNull() ?: worldMinY).coerceIn(worldMinY, worldMaxY)
+                    val hi = (yMax.text.toString().trim().toIntOrNull() ?: worldMaxY).coerceIn(worldMinY, worldMaxY)
+                    val r = (radius.text.toString().trim().toIntOrNull() ?: 16).coerceIn(1, 48)
+                    val bounds: IntArray = if (scopeGroup.checkedRadioButtonId == 3001 && sel != null) {
+                        intArrayOf(sel.minX, sel.maxX, sel.minZ, sel.maxZ)
+                    } else {
+                        val cx = mapView.currentCameraBlockX()
+                        val cz = mapView.currentCameraBlockZ()
+                        intArrayOf(cx - r * 16, cx + r * 16, cz - r * 16, cz + r * 16)
+                    }
+                    runFinder(kind, terms, bounds, minOf(lo, hi), maxOf(lo, hi), dim)
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun runFinder(kind: Int, terms: List<String>, bounds: IntArray, y0: Int, y1: Int, dim: Int) {
+        val bridge = LevelDbSession.bridge ?: return
+        val minCx = Math.floorDiv(bounds[0], 16)
+        val maxCx = Math.floorDiv(bounds[1], 16)
+        val minCz = Math.floorDiv(bounds[2], 16)
+        val maxCz = Math.floorDiv(bounds[3], 16)
+        val centerX = mapView.currentCameraBlockX()
+        val centerZ = mapView.currentCameraBlockZ()
+        val chunks = ArrayList<Pair<Int, Int>>()
+        for (cx in minCx..maxCx) for (cz in minCz..maxCz) chunks.add(cx to cz)
+        if (chunks.size > 6000) {
+            Toast.makeText(this, "That area is too large to search (${chunks.size} chunks, max 6000)", Toast.LENGTH_LONG).show()
+            return
+        }
+        // Nearest chunks first so the 3,000-hit cap keeps the closest results.
+        chunks.sortBy {
+            val dx = it.first * 16 + 8 - centerX
+            val dz = it.second * 16 + 8 - centerZ
+            dx.toLong() * dx + dz.toLong() * dz
+        }
+        val maxHits = 3000
+        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val dialog = progressDialog("Searching…", cancelled)
+        val hits = java.util.concurrent.ConcurrentLinkedQueue<SearchHit>()
+        val hitCount = java.util.concurrent.atomic.AtomicInteger()
+        val nextChunk = java.util.concurrent.atomic.AtomicInteger()
+        val doneChunks = java.util.concurrent.atomic.AtomicInteger()
+        val store = dbStore(bridge)
+        val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+        val workers = (0 until threads).map {
+            Thread({
+                while (!cancelled.get() && hitCount.get() < maxHits) {
+                    val i = nextChunk.getAndIncrement()
+                    if (i >= chunks.size) break
+                    val (cx, cz) = chunks[i]
+                    val remaining = { maxHits - hitCount.get() }
+                    val sink: (SearchHit) -> Unit = { h ->
+                        if (h.x in bounds[0]..bounds[1] && h.z in bounds[2]..bounds[3] && hitCount.incrementAndGet() <= maxHits) {
+                            hits.add(h)
+                        }
+                    }
+                    try {
+                        when (kind) {
+                            0 -> WorldSearch.searchBlocksInChunk(store, dim, cx, cz, y0, y1, terms, remaining, sink)
+                            1 -> WorldSearch.searchEntitiesInChunk(store, dim, cx, cz, terms, remaining, sink)
+                            else -> WorldSearch.searchTileEntitiesInChunk(store, dim, cx, cz, terms, remaining, sink)
+                        }
+                    } catch (_: Throwable) {
+                    }
+                    val d = doneChunks.incrementAndGet()
+                    if (d % 8 == 0) runOnUiThread { dialog.setMessage("Chunk $d / ${chunks.size} — ${minOf(hitCount.get(), maxHits)} found") }
+                }
+            }, "Finder").apply { start() }
+        }
+        Thread({
+            workers.forEach { it.join() }
+            val list = hits.toList().sortedBy {
+                val dx = it.x - centerX
+                val dz = it.z - centerZ
+                dx.toLong() * dx + dz.toLong() * dz
+            }
+            runOnUiThread {
+                dialog.dismiss()
+                finderHitsList = list
+                finderCenterX = centerX
+                finderCenterZ = centerZ
+                mapView.finderHits = list.map { MapView.FinderMark(it.x, it.y, it.z, it.kind) }
+                if (list.isEmpty()) {
+                    Toast.makeText(this, if (cancelled.get()) "Cancelled" else "Nothing found", Toast.LENGTH_SHORT).show()
+                } else {
+                    showFinderResults()
+                }
+            }
+        }, "FinderJoin").start()
+    }
+
+    private fun showFinderResults() {
+        val list = finderHitsList
+        if (list.isEmpty()) {
+            Toast.makeText(this, "No find results yet", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val shown = list.take(400)
+        val labels = shown.map { h ->
+            val dist = Math.sqrt(((h.x - finderCenterX).toDouble().let { it * it }) + ((h.z - finderCenterZ).toDouble().let { it * it })).toInt()
+            "${niceName(h.label)}  (${h.x}, ${h.y}, ${h.z}) • ${dist} blocks"
+        }.toTypedArray()
+        val title = if (list.size > shown.size) "${list.size} results (nearest ${shown.size} listed)" else "${list.size} results"
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setItems(labels) { _, which ->
+                val h = shown[which]
+                if (mapView.currentZoom() < 12f) mapView.zoomToLevel(12f)
+                mapView.centerOnBlock(h.x, h.z)
+            }
+            .setPositiveButton("Close", null)
+            .setNeutralButton("Clear") { _, _ -> clearFinderResults() }
+            .show()
+    }
+
+    // ------------------------------------------------------------------
+    // Move / delete an entity (long-press its icon)
+    // ------------------------------------------------------------------
+
+    private var pendingMove: MapView.MarkerDraw? = null
+
+    private fun handleMarkerLongPress(hits: List<MapView.MarkerDraw>) {
+        val entities = hits.filter { it.kind == 0 && it.actorKey != null }
+        if (entities.isEmpty()) {
+            handleMarkerTap(hits)
+            return
+        }
+        if (entities.size == 1) { showEntityActions(entities[0]); return }
+        AlertDialog.Builder(this)
+            .setTitle("Which entity?")
+            .setItems(entities.map { niceName(it.label) + " (${it.worldX}, ${it.worldY}, ${it.worldZ})" }.toTypedArray()) { _, i ->
+                showEntityActions(entities[i])
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showEntityActions(m: MapView.MarkerDraw) {
+        AlertDialog.Builder(this)
+            .setTitle("${niceName(m.label)} (${m.worldX}, ${m.worldY}, ${m.worldZ})")
+            .setItems(arrayOf("Open LevelDB record", "Move… (tap the new spot)", "Delete entity")) { _, which ->
+                when (which) {
+                    0 -> openMarker(m)
+                    1 -> {
+                        pendingMove = m
+                        mapView.markerTapsEnabled = false
+                        showInfo("Tap the new spot for ${niceName(m.label)}")
+                    }
+                    else -> confirmEntityDelete(m)
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun confirmEntityMove(m: MapView.MarkerDraw, blockX: Int, blockZ: Int) {
+        val key = m.actorKey ?: return
+        val xi = EditText(this).apply {
+            hint = "X"; setSingleLine()
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_SIGNED or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
+            setText((blockX + 0.5).toString())
+        }
+        val yi = EditText(this).apply {
+            hint = "Y"; setSingleLine()
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_SIGNED or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
+            setText(m.worldY.toDouble().toString())
+        }
+        val zi = EditText(this).apply {
+            hint = "Z"; setSingleLine()
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_SIGNED or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
+            setText((blockZ + 0.5).toString())
+        }
+        val surface = Button(this).apply {
+            text = "Set Y to the surface here"
+            setOnClickListener {
+                val grid = mapView.gridAt(Math.floorDiv(blockX, 16) to Math.floorDiv(blockZ, 16))
+                val col = grid?.get(Math.floorMod(blockX, 16))?.get(Math.floorMod(blockZ, 16))
+                if (col != null) yi.setText((col.surfaceY + 1).toDouble().toString())
+                else Toast.makeText(this@MapViewerActivity, "That chunk is not loaded", Toast.LENGTH_SHORT).show()
+            }
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(xi, LinearLayout.LayoutParams(-1, -2))
+            addView(yi, LinearLayout.LayoutParams(-1, -2))
+            addView(zi, LinearLayout.LayoutParams(-1, -2))
+            addView(surface, LinearLayout.LayoutParams(-1, -2))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Move ${niceName(m.label)}")
+            .setView(box)
+            .setPositiveButton("Move") { _, _ ->
+                val nx = xi.text.toString().trim().toDoubleOrNull()
+                val ny = yi.text.toString().trim().toDoubleOrNull()
+                val nz = zi.text.toString().trim().toDoubleOrNull()
+                if (nx == null || ny == null || nz == null) {
+                    Toast.makeText(this, "Enter valid X, Y and Z", Toast.LENGTH_SHORT).show()
+                } else {
+                    runEntityEdit("Move ${niceName(m.label)} to (${"%.1f".format(nx)}, ${"%.1f".format(ny)}, ${"%.1f".format(nz)})") { store, entry, dim ->
+                        EntityEditor.move(store, dim, key, nx, ny, nz, entry)
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun confirmEntityDelete(m: MapView.MarkerDraw) {
+        val key = m.actorKey ?: return
+        AlertDialog.Builder(this)
+            .setTitle("Delete ${niceName(m.label)}?")
+            .setMessage("At (${m.worldX}, ${m.worldY}, ${m.worldZ}). You can undo this with Undo Last Edit.")
+            .setPositiveButton("Delete") { _, _ ->
+                runEntityEdit("Delete ${niceName(m.label)} at (${m.worldX}, ${m.worldY}, ${m.worldZ})") { store, entry, dim ->
+                    EntityEditor.delete(store, dim, key, m.worldX, m.worldZ, entry)
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun runEntityEdit(
+        description: String,
+        action: (KeyStore, HistoryStore.EntryWriter, Int) -> EntityEditor.Outcome
+    ) {
+        val bridge = LevelDbSession.bridge ?: return
+        val dim = selectedDbDimension()
+        Thread({
+            val entry = history.beginEntry(description, true)
+            try {
+                val outcome = action(dbStore(bridge), entry, dim)
+                if (outcome.ok) {
+                    val meta = entry.commit()
+                    runOnUiThread {
+                        reloadMarkers()
+                        Toast.makeText(this, description, Toast.LENGTH_SHORT).show()
+                    }
+                } else {
+                    entry.abort()
+                    runOnUiThread { Toast.makeText(this, outcome.message, Toast.LENGTH_LONG).show() }
+                }
+            } catch (e: Throwable) {
+                entry.abort()
+                runOnUiThread { showErrorDialog(this, "Entity edit failed", e) }
+            }
+        }, "EntityEdit").start()
     }
 
     // ------------------------------------------------------------------

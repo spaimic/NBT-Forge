@@ -44,6 +44,47 @@ class MapView(context: Context) : View(context) {
 
     /** Tapped marker icons (top-most first); only used below the per-block-grid zoom. */
     var onMarkerTap: ((List<MarkerDraw>) -> Unit)? = null
+    /** Long-pressed marker icons (top-most first). */
+    var onMarkerLongPress: ((List<MarkerDraw>) -> Unit)? = null
+    /** Turn off to let taps fall through to the map (used while choosing a move destination). */
+    var markerTapsEnabled: Boolean = true
+
+    /** A search result drawn as a ring on the map. */
+    class FinderMark(val x: Int, val y: Int, val z: Int, val kind: Int)
+    var finderHits: List<FinderMark> = emptyList()
+        set(value) { field = value; invalidate() }
+    private val finderRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = 4f; color = Color.rgb(255, 40, 40)
+    }
+    private val finderHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = 8f; color = Color.WHITE
+    }
+    private val longPressRunnable = Runnable {
+        if (!dragging && !pinching && !hadMultiTouch && markerTapsEnabled && zoom < blockGridZoom) {
+            val hits = markersAt(downX, downY)
+            if (hits.isNotEmpty() && onMarkerLongPress != null) {
+                longPressFired = true
+                performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                onMarkerLongPress?.invoke(hits)
+            }
+        }
+    }
+    private var longPressFired = false
+
+    fun zoomToLevel(level: Float) { changeZoom(level.coerceIn(minZoom, maxZoom), width / 2f, height / 2f) }
+    fun requestVisibleAgain() { requestVisible(force = true) }
+    fun dropChunks(list: Collection<Pair<Int, Int>>) {
+        for (pos in list) {
+            chunks.remove(pos); chunkLayers.remove(pos); chunkBiomes.remove(pos)
+            chunkBitmaps.remove(pos)?.let { old ->
+                val prev = staleBitmaps.put(pos, old)
+                if (prev != null && prev !== old && !prev.isRecycled) prev.recycle()
+            }
+            bitmapAccessOrder.remove(pos)
+            markMegaDirty(pos)
+        }
+        requestVisible(force = true)
+    }
 
     var onVisibleChunksChanged: ((Set<Pair<Int, Int>>) -> Unit)? = null
     var onTap: ((worldX: Int, worldY: Int, worldZ: Int) -> Unit)? = null
@@ -950,6 +991,18 @@ class MapView(context: Context) : View(context) {
             canvas.drawLines(lines, 0, li, blockGridPaint)
         }
 
+        // Search results: a ring around each hit.
+        if (finderHits.isNotEmpty()) {
+            val ringRadius = (zoom * 0.5f).coerceIn(8f, 28f)
+            for (h in finderHits) {
+                val fx = screenX(h.x + 0.5f)
+                val fz = screenZ(h.z + 0.5f)
+                if (fx < -30f || fx > width + 30f || fz < -30f || fz > height + 30f) continue
+                canvas.drawCircle(fx, fz, ringRadius, finderHaloPaint)
+                canvas.drawCircle(fx, fz, ringRadius, finderRingPaint)
+            }
+        }
+
         fun drawMarker(m: MarkerDraw, size: Int) {
             val sx = screenX(m.worldX + 0.5f)
             val sz = screenZ(m.worldZ + 0.5f)
@@ -1024,7 +1077,10 @@ class MapView(context: Context) : View(context) {
                 downX=event.x; downY=event.y
                 lastX=event.x; lastY=event.y
                 dragging=false; pinching=false; hadMultiTouch=false
+                longPressFired=false
+                removeCallbacks(longPressRunnable)
                 selectionHandle = if (selection != null) hitSelectionHandle(event.x,event.y) else 0
+                if (selectionHandle == 0) postDelayed(longPressRunnable, android.view.ViewConfiguration.getLongPressTimeout().toLong())
                 if (selectionHandle != 0) {
                     val s=selection!!
                     selectionDragStartX = when(selectionHandle) {
@@ -1040,6 +1096,7 @@ class MapView(context: Context) : View(context) {
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 hadMultiTouch=true; pinching=true; dragging=false
+                removeCallbacks(longPressRunnable)
                 selectionHandle=0
                 ignoreNextSinglePointerMove=true
                 return true
@@ -1075,7 +1132,8 @@ class MapView(context: Context) : View(context) {
                 if (!pinching && !scaleDetector.isInProgress && event.pointerCount==1) {
                     if(ignoreNextSinglePointerMove){lastX=event.x;lastY=event.y;ignoreNextSinglePointerMove=false;return true}
                     val dx=event.x-lastX; val dz=event.y-lastY
-                    if(kotlin.math.abs(event.x-downX)>12 || kotlin.math.abs(event.y-downY)>12) dragging=true
+                    if(kotlin.math.abs(event.x-downX)>12 || kotlin.math.abs(event.y-downY)>12) { dragging=true; removeCallbacks(longPressRunnable) }
+                    if (longPressFired) return true
                     cameraX-=dx/zoom; cameraZ-=dz/zoom
                     lastX=event.x;lastY=event.y;requestVisible()
                 }
@@ -1085,14 +1143,16 @@ class MapView(context: Context) : View(context) {
                 hadMultiTouch=true; pinching=true; ignoreNextSinglePointerMove=true; selectionHandle=0; return true
             }
             MotionEvent.ACTION_UP -> {
+                removeCallbacks(longPressRunnable)
                 val wasGesture=hadMultiTouch||pinching
                 pinching=false; ignoreNextSinglePointerMove=false
                 if(selectionHandle!=0){ selectionHandle=0; return true }
-                if(!wasGesture && !dragging) handleTap(event.x,event.y)
+                if(!wasGesture && !dragging && !longPressFired) handleTap(event.x,event.y)
+                longPressFired=false
                 hadMultiTouch=false
                 return true
             }
-            MotionEvent.ACTION_CANCEL -> { selectionHandle=0;pinching=false;hadMultiTouch=false;ignoreNextSinglePointerMove=false;return true }
+            MotionEvent.ACTION_CANCEL -> { removeCallbacks(longPressRunnable); longPressFired=false; selectionHandle=0;pinching=false;hadMultiTouch=false;ignoreNextSinglePointerMove=false;return true }
         }
         return true
     }
@@ -1159,6 +1219,21 @@ class MapView(context: Context) : View(context) {
         requestVisible(force = true)
     }
 
+    /** Marker icons under a screen point, top-most (entities) first, at most 12. */
+    private fun markersAt(tapX: Float, tapY: Float): List<MarkerDraw> {
+        val hits = ArrayList<MarkerDraw>()
+        fun collect(list: List<MarkerDraw>) {
+            for (mk in list) {
+                val sx = screenX(mk.worldX + 0.5f)
+                val sz = screenZ(mk.worldZ + 0.5f)
+                if (tapX in (sx - 22f)..(sx + 22f) && tapY in (sz - 38f)..(sz + 8f)) hits.add(mk)
+            }
+        }
+        if (showTileEntityIcons) collect(blockEntityMarkers)
+        if (showEntityIcons) collect(entityMarkers)
+        return hits.asReversed().take(12)
+    }
+
     private fun handleTap(tapX: Float, tapY: Float) {
         val hit = locators.lastOrNull { l ->
             val lx = screenX(l.x + 0.5f)
@@ -1168,20 +1243,10 @@ class MapView(context: Context) : View(context) {
         if (hit != null && onLocatorTap != null) { onLocatorTap?.invoke(hit); return }
         // Entity / tile-entity icons: tapping one opens its LevelDB record. At the per-block
         // grid zoom the block dialog handles this instead.
-        if (onMarkerTap != null && zoom < blockGridZoom) {
-            val hits = ArrayList<MarkerDraw>()
-            fun collect(list: List<MarkerDraw>) {
-                for (m in list) {
-                    val sx = screenX(m.worldX + 0.5f)
-                    val sz = screenZ(m.worldZ + 0.5f)
-                    if (tapX in (sx - 22f)..(sx + 22f) && tapY in (sz - 38f)..(sz + 8f)) hits.add(m)
-                }
-            }
-            if (showTileEntityIcons) collect(blockEntityMarkers)
-            if (showEntityIcons) collect(entityMarkers)
+        if (onMarkerTap != null && markerTapsEnabled && zoom < blockGridZoom) {
+            val hits = markersAt(tapX, tapY)
             if (hits.isNotEmpty()) {
-                // Entities are drawn last (on top), so list them first.
-                onMarkerTap?.invoke(hits.asReversed().take(12))
+                onMarkerTap?.invoke(hits)
                 return
             }
         }

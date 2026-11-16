@@ -55,7 +55,7 @@ object SubChunkEditor {
         }
         return encode(decoded)
     }
-    private fun findOrAddPalette(palette: MutableList<NbtTag.Compound>, name: String): Int {
+    internal fun findOrAddPalette(palette: MutableList<NbtTag.Compound>, name: String): Int {
         val existing = palette.indexOfFirst {
             (it.entries["name"] as? NbtTag.Str)?.value == name
         }
@@ -105,7 +105,7 @@ object SubChunkEditor {
         return Decoded(version, indexByte, layers)
     }
 
-    private fun encode(decoded: Decoded): ByteArray {
+    internal fun encode(decoded: Decoded): ByteArray {
         val out = ByteArrayOutputStream()
         out.write(decoded.version)
         out.write(decoded.layers.size)
