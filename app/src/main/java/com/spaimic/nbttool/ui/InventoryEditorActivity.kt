@@ -8,6 +8,7 @@ import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
 import com.spaimic.nbttool.nbt.NbtHistory
 import com.spaimic.nbttool.nbt.NbtTag
+import com.spaimic.nbttool.nbt.NbtIO
 import com.spaimic.nbttool.shizuku.LevelDbSession
 
 /** Visual editor for the local player's Bedrock Inventory list. */
@@ -17,12 +18,16 @@ class InventoryEditorActivity : AppCompatActivity() {
     private lateinit var grid: GridLayout
     private lateinit var status: TextView
     private var changed = false
+    private lateinit var originalPlayer: NbtTag.Compound
+    private var wasDirtyOnOpen = false
     private var selectedSlot = 0
     private val slotViews = ArrayList<TextView>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         player = LevelDbSession.loadedEntries[PLAYER_KEY] ?: run { finish(); return }
+        originalPlayer = copyPlayer(player)
+        wasDirtyOnOpen = LevelDbSession.dirtyEntries.contains(PLAYER_KEY)
         inventory = findInventory(player) ?: run {
             Toast.makeText(this, "No Inventory list was found in player data.", Toast.LENGTH_LONG).show()
             finish()
@@ -55,7 +60,7 @@ class InventoryEditorActivity : AppCompatActivity() {
         root.addView(controls)
         val saveRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         saveRow.addView(actionButton("Save inventory") { saveInventory() }, LinearLayout.LayoutParams(0, dp(50), 1f))
-        saveRow.addView(actionButton("Discard") { finish() }, LinearLayout.LayoutParams(0, dp(50), 1f))
+        saveRow.addView(actionButton("Discard") { discardChanges() }, LinearLayout.LayoutParams(0, dp(50), 1f))
         root.addView(saveRow)
         setContentView(ScrollView(this).apply { addView(root) })
         rebuildGrid()
@@ -73,7 +78,7 @@ class InventoryEditorActivity : AppCompatActivity() {
                 gravity = Gravity.CENTER
                 textSize = 10f
                 maxLines = 3
-                text = if (name.isBlank()) "\${slotLabel(slot)}\\n—"
+                text = if (name.isBlank()) slotLabel(slot) + "\n—" else slotLabel(slot) + "\n" + shortName(name) + "\n×" + count
                     else "\${slotLabel(slot)}\\n\${shortName(name)}\\n×$count"
                 setTextColor(0xFFFFFFFF.toInt())
                 setBackgroundColor(if (slot == selectedSlot) 0xFF286B83.toInt() else 0xFF30343A.toInt())
@@ -229,6 +234,8 @@ class InventoryEditorActivity : AppCompatActivity() {
         try {
             LevelDbSession.saveEntries(listOf(PLAYER_KEY))
             changed = false
+            originalPlayer = copyPlayer(player)
+            wasDirtyOnOpen = LevelDbSession.dirtyEntries.contains(PLAYER_KEY)
             Toast.makeText(this, "Inventory saved to the local world.", Toast.LENGTH_SHORT).show()
         } catch (e: Exception) {
             showErrorDialog("Couldn't save inventory", e)
@@ -239,9 +246,20 @@ class InventoryEditorActivity : AppCompatActivity() {
         if (!changed) { super.onBackPressed(); return }
         AlertDialog.Builder(this).setTitle("Unsaved inventory changes")
             .setMessage("Save your inventory edits before leaving?")
-            .setPositiveButton("Save") { _, _ -> saveInventory(); finish() }
-            .setNegativeButton("Discard") { _, _ -> finish() }
+            .setPositiveButton("Save") { _, _ -> saveInventory(); if (!changed) finish() }
+            .setNegativeButton("Discard") { _, _ -> discardChanges() }
             .setNeutralButton("Cancel", null).show()
+    }
+
+    private fun copyPlayer(source: NbtTag.Compound): NbtTag.Compound =
+        NbtIO.readRootCompoundNoHeader(NbtIO.writeRootCompoundNoHeader(source))
+
+    private fun discardChanges() {
+        if (changed) {
+            LevelDbSession.loadedEntries[PLAYER_KEY] = copyPlayer(originalPlayer)
+            if (!wasDirtyOnOpen) LevelDbSession.dirtyEntries.remove(PLAYER_KEY)
+        }
+        finish()
     }
 
     private fun findInventory(root: NbtTag.Compound): NbtTag.ListTag? {
