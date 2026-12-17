@@ -3486,6 +3486,7 @@ class MapViewerActivity : AppCompatActivity() {
 
         panel.addView(drawerCategory("World Editor"))
         panel.addView(drawerRow(R.drawable.player, "Player Editor") { openLocalPlayerLazily() })
+        panel.addView(drawerRow(R.drawable.player, "Inventory Editor") { openLocalPlayerInventoryLazily() })
         panel.addView(drawerRow(R.drawable.multiplayer, "Multiplayer Editor") { showKeyPickerLazily("Multiplayer Players") { it.startsWith("player_server_") } })
         panel.addView(drawerRow(R.drawable.world_setting, "World Editor") { openLevelDatEditor() })
         panel.addView(drawerRow(R.drawable.mcstructure, "MCStructure Editor") { startActivity(Intent(this, McStructureBrowserActivity::class.java)) })
@@ -3653,6 +3654,27 @@ class MapViewerActivity : AppCompatActivity() {
                 runOnUiThread { openEntry(keyName) }
             } catch (e: Exception) {
                 runOnUiThread { showErrorDialog(this, "Couldn't load $titleText", e) }
+            }
+        }.start()
+    }
+
+    private fun openLocalPlayerInventoryLazily() {
+        Thread {
+            try {
+                val bridge = LevelDbSession.bridge
+                    ?: throw IllegalStateException("World database isn't open")
+                val rawKey = "~local_player".toByteArray(Charsets.UTF_8)
+                val bytes = bridge.read(rawKey)
+                    ?: throw IllegalStateException("No ~local_player data exists in this world")
+                LevelDbSession.keyBytesByName["~local_player"] = rawKey
+                LevelDbSession.loadedEntries["~local_player"] = NbtIO.readRootCompoundNoHeader(bytes)
+                runOnUiThread {
+                    startActivity(Intent(this, InventoryEditorActivity::class.java).apply {
+                        putExtra(InventoryEditorActivity.EXTRA_PLAYER_KEY, "~local_player")
+                    })
+                }
+            } catch (e: Exception) {
+                runOnUiThread { showErrorDialog(this, "Couldn't open player inventory", e) }
             }
         }.start()
     }
