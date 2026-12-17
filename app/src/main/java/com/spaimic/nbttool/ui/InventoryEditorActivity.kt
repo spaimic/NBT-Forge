@@ -78,8 +78,7 @@ class InventoryEditorActivity : AppCompatActivity() {
                 gravity = Gravity.CENTER
                 textSize = 10f
                 maxLines = 3
-                text = if (name.isBlank()) slotLabel(slot) + "\n—" else slotLabel(slot) + "\n" + shortName(name) + "\n×" + count
-                    else "\${slotLabel(slot)}\\n\${shortName(name)}\\n×$count"
+                text = if (name.isBlank()) slotLabel(slot) + "\n—" else "${slotLabel(slot)}\n${shortName(name)}\n×$count"
                 setTextColor(0xFFFFFFFF.toInt())
                 setBackgroundColor(if (slot == selectedSlot) 0xFF286B83.toInt() else 0xFF30343A.toInt())
                 setPadding(dp(2), dp(4), dp(2), dp(4))
