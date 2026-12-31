@@ -2,304 +2,213 @@ package com.spaimic.nbttool.ui
 
 import android.app.AlertDialog
 import android.os.Bundle
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.Gravity
-import android.view.ViewGroup
 import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
+import com.spaimic.nbttool.R
 import com.spaimic.nbttool.nbt.NbtHistory
-import com.spaimic.nbttool.nbt.NbtTag
 import com.spaimic.nbttool.nbt.NbtIO
+import com.spaimic.nbttool.nbt.NbtTag
 import com.spaimic.nbttool.shizuku.LevelDbSession
 
-/** Visual editor for the local player's Bedrock Inventory list. */
+/** Bedrock player inventory: slots 0..35, armor 100..103, offhand 150. */
 class InventoryEditorActivity : AppCompatActivity() {
-    private lateinit var inventory: NbtTag.ListTag
-    private lateinit var player: NbtTag.Compound
-    private lateinit var grid: GridLayout
-    private lateinit var status: TextView
-    private var changed = false
-    private lateinit var originalPlayer: NbtTag.Compound
-    private var wasDirtyOnOpen = false
-    private var selectedSlot = 0
-    private val slotViews = ArrayList<TextView>()
+    private lateinit var player:NbtTag.Compound
+    private lateinit var inventory:NbtTag.ListTag
+    private lateinit var ender:NbtTag.ListTag
+    private lateinit var original:NbtTag.Compound
+    private lateinit var body:LinearLayout
+    private lateinit var tabs:LinearLayout
+    private lateinit var status:TextView
+    private var changed=false
+    private var wasDirty=false
+    private var section=Section.MAIN
+    private var selected=0
+    private enum class Section { MAIN, ARMOR, OFFHAND, ENDER }
+    private data class Slot(val id:Int,val label:String)
+    private val mainSlots=(0..35).map { Slot(it,if(it<9) "Hotbar $it" else "Slot $it") }
+    private val armorSlots=listOf(Slot(100,"Helmet"),Slot(101,"Chestplate"),Slot(102,"Leggings"),Slot(103,"Boots"))
+    private val offhandSlots=listOf(Slot(150,"Offhand"))
+    private val enderSlots=(0..26).map { Slot(it,"Slot $it") }
 
-    override fun onCreate(savedInstanceState: Bundle?) {
+    override fun onCreate(savedInstanceState:Bundle?) {
         super.onCreate(savedInstanceState)
-        player = LevelDbSession.loadedEntries[PLAYER_KEY] ?: run { finish(); return }
-        originalPlayer = copyPlayer(player)
-        wasDirtyOnOpen = LevelDbSession.dirtyEntries.contains(PLAYER_KEY)
-        inventory = findInventory(player) ?: run {
-            Toast.makeText(this, "No Inventory list was found in player data.", Toast.LENGTH_LONG).show()
-            finish()
-            return
+        player=LevelDbSession.loadedEntries[PLAYER_KEY] ?: run { finish(); return }
+        original=copy(player); wasDirty=LevelDbSession.dirtyEntries.contains(PLAYER_KEY)
+        inventory=findList(player,"Inventory") ?: run {
+            Toast.makeText(this,"No player Inventory list was found.",Toast.LENGTH_LONG).show(); finish(); return
         }
-        title = "Inventory Editor"
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(8), dp(12), dp(12))
-        }
-        status = TextView(this).apply {
-            text = "Player Inventory • 36 slots"
-            textSize = 16f
-            setPadding(0, dp(4), 0, dp(12))
-        }
-        root.addView(status)
-        root.addView(sectionLabel("HOTBAR + MAIN INVENTORY"))
-        grid = GridLayout(this).apply { columnCount = 9; rowCount = 4 }
-        root.addView(grid, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        ))
-        val controls = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding(0, dp(12), 0, dp(4))
-        }
-        controls.addView(actionButton("Add item") { addItem() }, LinearLayout.LayoutParams(0, dp(48), 1f))
-        controls.addView(actionButton("Edit selected") { editSelected() }, LinearLayout.LayoutParams(0, dp(48), 1f))
-        controls.addView(actionButton("Clear slot") { clearSelected() }, LinearLayout.LayoutParams(0, dp(48), 1f))
-        root.addView(controls)
-        val saveRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        saveRow.addView(actionButton("Save inventory") { saveInventory() }, LinearLayout.LayoutParams(0, dp(50), 1f))
-        saveRow.addView(actionButton("Discard") { discardChanges() }, LinearLayout.LayoutParams(0, dp(50), 1f))
-        root.addView(saveRow)
-        setContentView(ScrollView(this).apply { addView(root) })
-        rebuildGrid()
+        ender=player.entries["EnderChestInventory"] as? NbtTag.ListTag
+            ?: NbtTag.ListTag(10,mutableListOf()).also { player.entries["EnderChestInventory"]=it }
+        title="Inventory Editor"
+        val root=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(dp(12),dp(8),dp(12),dp(12)) }
+        status=TextView(this).apply { textSize=15f; setPadding(0,dp(4),0,dp(8)) }; root.addView(status)
+        tabs=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL; gravity=Gravity.CENTER }; root.addView(tabs)
+        body=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }; root.addView(body,LinearLayout.LayoutParams(-1,0,1f))
+        val actions=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL }
+        actions.addView(button("Add") { addItem() },LinearLayout.LayoutParams(0,dp(48),1f))
+        actions.addView(button("Edit") { editItem() },LinearLayout.LayoutParams(0,dp(48),1f))
+        actions.addView(button("Clear") { clearItem() },LinearLayout.LayoutParams(0,dp(48),1f)); root.addView(actions)
+        val save=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL }
+        save.addView(button("Save") { save() },LinearLayout.LayoutParams(0,dp(50),1f))
+        save.addView(button("Discard") { discard() },LinearLayout.LayoutParams(0,dp(50),1f)); root.addView(save)
+        setContentView(ScrollView(this).apply { addView(root) }); render()
     }
-
-    private fun rebuildGrid() {
-        grid.removeAllViews()
-        slotViews.clear()
-        val entries = entriesBySlot()
-        for (slot in 0 until 36) {
-            val item = entries[slot]
-            val name = item?.let { (it.entries["Name"] as? NbtTag.Str)?.value }.orEmpty()
-            val count = item?.let { it.entries["Count"]?.let(::numeric) } ?: 0
-            val cell = TextView(this).apply {
-                gravity = Gravity.CENTER
-                textSize = 10f
-                maxLines = 3
-                text = if (name.isBlank()) slotLabel(slot) + "\n—" else "${slotLabel(slot)}\n${shortName(name)}\n×$count"
-                setTextColor(0xFFFFFFFF.toInt())
-                setBackgroundColor(if (slot == selectedSlot) 0xFF286B83.toInt() else 0xFF30343A.toInt())
-                setPadding(dp(2), dp(4), dp(2), dp(4))
-                setOnClickListener { selectedSlot = slot; updateSelection() }
-                setOnLongClickListener { selectedSlot = slot; updateSelection(); editSelected(); true }
+    private fun slots()=when(section) { Section.MAIN->mainSlots; Section.ARMOR->armorSlots; Section.OFFHAND->offhandSlots; Section.ENDER->enderSlots }
+    private fun activeList()=if(section==Section.ENDER) ender else inventory
+    private fun slotOf(item:NbtTag.Compound)=(item.entries["Slot"] as? NbtTag.Byte)?.value?.toInt()?.and(255) ?: -1
+    private fun itemName(item:NbtTag.Compound)=(item.entries["Name"] as? NbtTag.Str)?.value.orEmpty()
+    private fun itemAt(slot:Int)=activeList().items.filterIsInstance<NbtTag.Compound>().firstOrNull { slotOf(it)==slot && itemName(it).isNotBlank() }
+    private fun itemCount(item:NbtTag.Compound)=when(val t=item.entries["Count"]) {
+        is NbtTag.Byte->t.value.toInt() and 255; is NbtTag.Short->t.value.toInt()
+        is NbtTag.Int->t.value; is NbtTag.Long->t.value.toInt(); else->0
+    }
+    private fun render() {
+        tabs.removeAllViews()
+        listOf(Section.MAIN to "Main",Section.ARMOR to "Armor",Section.OFFHAND to "Offhand",Section.ENDER to "Ender Chest").forEach { (s,label)->
+            tabs.addView(button(label) { section=s; selected=slots().first().id; render() },LinearLayout.LayoutParams(0,dp(44),1f))
+        }
+        body.removeAllViews()
+        val all=slots(); if(all.none { it.id==selected }) selected=all.first().id
+        body.addView(TextView(this).apply {
+            text=when(section) {
+                Section.MAIN->"HOTBAR + MAIN INVENTORY • 36 SLOTS"
+                Section.ARMOR->"ARMOR • 4 SLOTS"
+                Section.OFFHAND->"OFFHAND"
+                Section.ENDER->"ENDER CHEST • 27 SLOTS"
+            }; textSize=12f; setPadding(0,dp(10),0,dp(6))
+        })
+        val cols=if(section==Section.ARMOR) 4 else if(section==Section.OFFHAND) 1 else 9
+        val grid=GridLayout(this).apply { columnCount=cols }
+        all.forEachIndexed { index,spec->
+            val item=itemAt(spec.id)
+            val cell=LinearLayout(this).apply {
+                orientation=LinearLayout.VERTICAL; gravity=Gravity.CENTER; setPadding(dp(2),dp(3),dp(2),dp(3))
+                setBackgroundColor(if(spec.id==selected) 0xFF286B83.toInt() else 0xFF30343A.toInt())
+                setOnClickListener { selected=spec.id; render() }
+                setOnLongClickListener { selected=spec.id; editItem(); true }
             }
-            val params = GridLayout.LayoutParams().apply {
-                width = 0
-                height = dp(66)
-                columnSpec = GridLayout.spec(slot % 9, 1f)
-                rowSpec = GridLayout.spec(slot / 9)
-                setMargins(dp(2), dp(2), dp(2), dp(2))
+            val icon=ImageView(this).apply {
+                val key=item?.let { itemName(it).substringAfter(':').replace('-','_') }
+                val resId=key?.let { resources.getIdentifier(it,"drawable",packageName) } ?: 0
+                setImageResource(if(resId!=0) resId else R.drawable.item); scaleType=ImageView.ScaleType.FIT_CENTER
             }
-            grid.addView(cell, params)
-            slotViews.add(cell)
+            cell.addView(icon,LinearLayout.LayoutParams(dp(34),dp(34)))
+            cell.addView(TextView(this).apply {
+                gravity=Gravity.CENTER; textSize=9f; maxLines=2; setTextColor(0xFFFFFFFF.toInt())
+                text=if(item==null) "${spec.label}\\n—" else "${itemName(item).substringAfter(':').take(12)}\\n×${itemCount(item)}"
+            },LinearLayout.LayoutParams(-1,dp(30)))
+            grid.addView(cell,GridLayout.LayoutParams().apply {
+                width=0; height=dp(74); columnSpec=GridLayout.spec(index%cols,1f); rowSpec=GridLayout.spec(index/cols)
+                setMargins(dp(2),dp(2),dp(2),dp(2))
+            })
         }
-        updateSelection()
+        body.addView(grid)
+        val s=all.first { it.id==selected }; val item=itemAt(selected)
+        status.text=if(item==null) "${s.label} • Empty" else "${s.label} • ${itemName(item)}"
     }
-
-    private fun updateSelection() {
-        val item = entriesBySlot()[selectedSlot]
-        val name = item?.let { (it.entries["Name"] as? NbtTag.Str)?.value }.orEmpty()
-        status.text = if (name.isBlank()) "Selected slot $selectedSlot • Empty"
-            else "Selected slot $selectedSlot • $name"
-        slotViews.forEachIndexed { index, view ->
-            view.setBackgroundColor(if (index == selectedSlot) 0xFF286B83.toInt() else 0xFF30343A.toInt())
-        }
-    }
-
-    private fun entriesBySlot(): Map<Int, NbtTag.Compound> {
-        val result = LinkedHashMap<Int, NbtTag.Compound>()
-        for (tag in inventory.items) {
-            val item = tag as? NbtTag.Compound ?: continue
-            val slot = (item.entries["Slot"] as? NbtTag.Byte)?.value?.toInt()?.and(0xFF) ?: continue
-            val name = (item.entries["Name"] as? NbtTag.Str)?.value
-            if (slot in 0..35 && !name.isNullOrBlank()) result[slot] = item
-        }
-        return result
-    }
-
     private fun addItem() {
-        if (entriesBySlot().containsKey(selectedSlot)) {
-            Toast.makeText(this, "Choose an empty slot first.", Toast.LENGTH_SHORT).show()
-            return
-        }
-        showItemDialog("Add item to slot $selectedSlot", "minecraft:stone", 1, 0) { name, count, damage ->
-            if (name.isBlank() || count !in 1..255) {
-                Toast.makeText(this, "Enter an item identifier and count (1–255).", Toast.LENGTH_SHORT).show()
-                return@showItemDialog
-            }
+        if(itemAt(selected)!=null) { Toast.makeText(this,"Choose an empty slot first.",Toast.LENGTH_SHORT).show(); return }
+        itemDialog("Add item","minecraft:stone",1,0) { id,n,d->
+            if(!valid(id,n)) return@itemDialog
             NbtHistory.recordBefore(player)
-            val item = NbtTag.Compound(linkedMapOf(
-                "Name" to NbtTag.Str(name),
-                "Count" to NbtTag.Byte(count.toByte()),
-                "Damage" to NbtTag.Short(damage.toShort()),
-                "Slot" to NbtTag.Byte(selectedSlot.toByte()),
-                "tag" to NbtTag.Compound(linkedMapOf())
-            ))
-            val emptyIndex = inventory.items.indexOfFirst { tag ->
-                val c = tag as? NbtTag.Compound
-                c != null &&
-                    ((c.entries["Slot"] as? NbtTag.Byte)?.value?.toInt()?.and(0xFF) == selectedSlot) &&
-                    ((c.entries["Name"] as? NbtTag.Str)?.value.isNullOrBlank())
-            }
-            if (emptyIndex >= 0) inventory.items[emptyIndex] = item else inventory.items.add(item)
+            activeList().items.add(NbtTag.Compound(linkedMapOf(
+                "Name" to NbtTag.Str(id),"Count" to NbtTag.Byte(n.toByte()),"Damage" to NbtTag.Short(d.toShort()),
+                "Slot" to NbtTag.Byte(selected.toByte()),"tag" to NbtTag.Compound(linkedMapOf())
+            )))
             markChanged()
         }
     }
-
-    private fun editSelected() {
-        val item = entriesBySlot()[selectedSlot]
-        if (item == null) {
-            Toast.makeText(this, "This slot is empty. Use Add item.", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val name = (item.entries["Name"] as? NbtTag.Str)?.value ?: ""
-        val count = item.entries["Count"]?.let(::numeric) ?: 1
-        val damage = item.entries["Damage"]?.let(::numeric) ?: 0
-        showItemDialog("Edit slot $selectedSlot", name, count, damage) { newName, newCount, newDamage ->
-            if (newName.isBlank() || newCount !in 1..255) {
-                Toast.makeText(this, "Enter a valid item identifier and count (1–255).", Toast.LENGTH_SHORT).show()
-                return@showItemDialog
-            }
+    private fun editItem() {
+        val item=itemAt(selected) ?: run { Toast.makeText(this,"Slot is empty. Use Add.",Toast.LENGTH_SHORT).show(); return }
+        itemDialog("Edit ${itemName(item)}",itemName(item),itemCount(item),number(item.entries["Damage"])) { id,n,d->
+            if(!valid(id,n)) return@itemDialog
             NbtHistory.recordBefore(player)
-            item.entries["Name"] = NbtTag.Str(newName)
-            item.entries["Count"] = NbtTag.Byte(newCount.toByte())
-            item.entries["Damage"] = NbtTag.Short(newDamage.toShort())
-            item.entries["Slot"] = NbtTag.Byte(selectedSlot.toByte())
+            item.entries["Name"]=NbtTag.Str(id); item.entries["Count"]=NbtTag.Byte(n.toByte())
+            item.entries["Damage"]=NbtTag.Short(d.toShort()); item.entries["Slot"]=NbtTag.Byte(selected.toByte())
             markChanged()
         }
     }
-
-    private fun showItemDialog(
-        titleText: String, initialName: String, initialCount: Int, initialDamage: Int,
-        onApply: (String, Int, Int) -> Unit
-    ) {
-        val panel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(8), dp(20), 0)
-        }
-        val name = EditText(this).apply { hint = "minecraft:stone"; setSingleLine(true); setText(initialName) }
-        val count = EditText(this).apply {
-            hint = "Count (1–255)"
-            inputType = android.text.InputType.TYPE_CLASS_NUMBER
-            setText(initialCount.toString())
-        }
-        val damage = EditText(this).apply {
-            hint = "Damage"
-            inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_SIGNED
-            setText(initialDamage.toString())
-        }
-        panel.addView(sectionLabel("ITEM IDENTIFIER"))
-        panel.addView(name)
-        panel.addView(sectionLabel("STACK COUNT"))
-        panel.addView(count)
-        panel.addView(sectionLabel("DAMAGE"))
-        panel.addView(damage)
-        AlertDialog.Builder(this).setTitle(titleText).setView(panel)
-            .setPositiveButton("Apply") { _, _ ->
-                onApply(
-                    name.text.toString().trim(),
-                    count.text.toString().toIntOrNull() ?: 0,
-                    damage.text.toString().toIntOrNull() ?: 0
-                )
+    private fun itemDialog(titleText:String,initial:String,initialCount:Int,initialDamage:Int,apply:(String,Int,Int)->Unit) {
+        val panel=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(dp(18),dp(4),dp(18),0) }
+        val search=EditText(this).apply { hint="Search item ID"; setSingleLine(true) }
+        val id=EditText(this).apply { hint="minecraft:item_id"; setSingleLine(true); setText(initial) }
+        val amount=EditText(this).apply { hint="Count (1–255)"; inputType=android.text.InputType.TYPE_CLASS_NUMBER; setText(initialCount.toString()) }
+        val damage=EditText(this).apply { hint="Damage"; inputType=android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_SIGNED; setText(initialDamage.toString()) }
+        val choices=listOf("minecraft:stone","minecraft:dirt","minecraft:cobblestone","minecraft:oak_planks","minecraft:diamond",
+            "minecraft:iron_ingot","minecraft:gold_ingot","minecraft:diamond_sword","minecraft:iron_sword","minecraft:netherite_sword",
+            "minecraft:diamond_pickaxe","minecraft:iron_pickaxe","minecraft:bow","minecraft:shield","minecraft:elytra",
+            "minecraft:totem_of_undying","minecraft:apple","minecraft:golden_apple","minecraft:bread","minecraft:torch",
+            "minecraft:ender_pearl","minecraft:ender_chest")
+        val adapter=ArrayAdapter(this,android.R.layout.simple_list_item_1,choices.toMutableList())
+        val results=ListView(this).apply { this.adapter=adapter; setOnItemClickListener { _,_,pos,_-> id.setText(adapter.getItem(pos)) } }
+        search.addTextChangedListener(object:TextWatcher {
+            override fun beforeTextChanged(s:CharSequence?,start:Int,count:Int,after:Int) {}
+            override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int) {
+                val q=s?.toString().orEmpty().lowercase(); adapter.clear(); adapter.addAll(choices.filter { it.contains(q) }); adapter.notifyDataSetChanged()
             }
-            .setNegativeButton("Cancel", null).show()
+            override fun afterTextChanged(s:Editable?) {}
+        })
+        panel.addView(TextView(this).apply { text="SEARCH ITEM CATALOG"; textSize=11f }); panel.addView(search)
+        panel.addView(results,LinearLayout.LayoutParams(-1,dp(112)))
+        panel.addView(TextView(this).apply { text="ITEM IDENTIFIER"; textSize=11f }); panel.addView(id)
+        panel.addView(TextView(this).apply { text="STACK COUNT"; textSize=11f }); panel.addView(amount)
+        panel.addView(TextView(this).apply { text="DAMAGE"; textSize=11f }); panel.addView(damage)
+        AlertDialog.Builder(this).setTitle(titleText).setView(panel).setPositiveButton("Apply") { _,_->
+            apply(id.text.toString().trim(),amount.text.toString().toIntOrNull()?:0,damage.text.toString().toIntOrNull()?:0)
+        }.setNegativeButton("Cancel",null).show()
     }
-
-    private fun clearSelected() {
-        val item = entriesBySlot()[selectedSlot]
-        if (item == null) {
-            Toast.makeText(this, "Slot is already empty.", Toast.LENGTH_SHORT).show()
-            return
-        }
-        AlertDialog.Builder(this).setTitle("Clear slot $selectedSlot?")
-            .setMessage("Remove the item from this slot?")
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton("Clear") { _, _ ->
-                NbtHistory.recordBefore(player)
-                inventory.items.remove(item)
-                markChanged()
+    private fun valid(id:String,n:Int):Boolean {
+        if(!id.matches(Regex("[a-zA-Z0-9_.-]+:[a-zA-Z0-9_./-]+")) || n !in 1..255) {
+            Toast.makeText(this,"Enter a namespaced item ID and count (1–255).",Toast.LENGTH_SHORT).show(); return false
+        }; return true
+    }
+    private fun clearItem() {
+        val item=itemAt(selected) ?: run { Toast.makeText(this,"Slot is already empty.",Toast.LENGTH_SHORT).show(); return }
+        AlertDialog.Builder(this).setTitle("Clear selected slot?").setMessage("Remove ${itemName(item)}?")
+            .setNegativeButton("Cancel",null).setPositiveButton("Clear") { _,_->
+                NbtHistory.recordBefore(player); activeList().items.remove(item); markChanged()
             }.show()
     }
-
-    private fun markChanged() {
-        changed = true
-        LevelDbSession.markDirty(PLAYER_KEY)
-        rebuildGrid()
-    }
-
-    private fun saveInventory() {
+    private fun markChanged() { changed=true; LevelDbSession.markDirty(PLAYER_KEY); render() }
+    private fun save() {
         try {
-            LevelDbSession.saveEntries(listOf(PLAYER_KEY))
-            changed = false
-            originalPlayer = copyPlayer(player)
-            wasDirtyOnOpen = LevelDbSession.dirtyEntries.contains(PLAYER_KEY)
-            Toast.makeText(this, "Inventory saved to the local world.", Toast.LENGTH_SHORT).show()
-        } catch (e: Exception) {
-            showErrorDialog("Couldn't save inventory", e)
-        }
+            LevelDbSession.saveEntries(listOf(PLAYER_KEY)); changed=false; original=copy(player)
+            wasDirty=LevelDbSession.dirtyEntries.contains(PLAYER_KEY)
+            Toast.makeText(this,"Inventory saved to the local world.",Toast.LENGTH_SHORT).show()
+        } catch(e:Exception) { errorDialog("Couldn't save inventory",e) }
     }
-
     override fun onBackPressed() {
-        if (!changed) { super.onBackPressed(); return }
-        AlertDialog.Builder(this).setTitle("Unsaved inventory changes")
-            .setMessage("Save your inventory edits before leaving?")
-            .setPositiveButton("Save") { _, _ -> saveInventory(); if (!changed) finish() }
-            .setNegativeButton("Discard") { _, _ -> discardChanges() }
-            .setNeutralButton("Cancel", null).show()
+        if(!changed) { super.onBackPressed(); return }
+        AlertDialog.Builder(this).setTitle("Unsaved inventory changes").setMessage("Save edits before leaving?")
+            .setPositiveButton("Save") { _,_-> save(); if(!changed) finish() }
+            .setNegativeButton("Discard") { _,_-> discard() }.setNeutralButton("Cancel",null).show()
     }
-
-    private fun copyPlayer(source: NbtTag.Compound): NbtTag.Compound =
-        NbtIO.readRootCompoundNoHeader(NbtIO.writeRootCompoundNoHeader(source))
-
-    private fun discardChanges() {
-        if (changed) {
-            LevelDbSession.loadedEntries[PLAYER_KEY] = copyPlayer(originalPlayer)
-            if (!wasDirtyOnOpen) LevelDbSession.dirtyEntries.remove(PLAYER_KEY)
-        }
+    private fun copy(source:NbtTag.Compound)=NbtIO.readRootCompoundNoHeader(NbtIO.writeRootCompoundNoHeader(source))
+    private fun discard() {
+        if(changed) { LevelDbSession.loadedEntries[PLAYER_KEY]=copy(original); if(!wasDirty) LevelDbSession.dirtyEntries.remove(PLAYER_KEY) }
         finish()
     }
-
-    private fun findInventory(root: NbtTag.Compound): NbtTag.ListTag? {
-        (root.entries["Inventory"] as? NbtTag.ListTag)?.let { return it }
-        fun search(tag: NbtTag): NbtTag.ListTag? = when (tag) {
-            is NbtTag.Compound -> (tag.entries["Inventory"] as? NbtTag.ListTag)
-                ?: tag.entries.values.firstNotNullOfOrNull(::search)
-            is NbtTag.ListTag -> tag.items.firstNotNullOfOrNull(::search)
-            else -> null
+    private fun findList(root:NbtTag.Compound,key:String):NbtTag.ListTag? {
+        (root.entries[key] as? NbtTag.ListTag)?.let { return it }
+        fun scan(tag:NbtTag):NbtTag.ListTag?=when(tag) {
+            is NbtTag.Compound->(tag.entries[key] as? NbtTag.ListTag) ?: tag.entries.values.firstNotNullOfOrNull(::scan)
+            is NbtTag.ListTag->tag.items.firstNotNullOfOrNull(::scan)
+            else->null
         }
-        return root.entries.values.firstNotNullOfOrNull(::search)
+        return root.entries.values.firstNotNullOfOrNull(::scan)
     }
-
-    private fun numeric(tag: NbtTag): Int = when (tag) {
-        is NbtTag.Byte -> tag.value.toInt()
-        is NbtTag.Short -> tag.value.toInt()
-        is NbtTag.Int -> tag.value
-        is NbtTag.Long -> tag.value.toInt()
-        else -> 0
+    private fun number(tag:NbtTag?):Int=when(tag) {
+        is NbtTag.Byte->tag.value.toInt(); is NbtTag.Short->tag.value.toInt()
+        is NbtTag.Int->tag.value; is NbtTag.Long->tag.value.toInt(); else->0
     }
-
-    private fun shortName(name: String) = name.removePrefix("minecraft:").replace('_', ' ').take(13)
-    private fun slotLabel(slot: Int) = if (slot < 9) "H$slot" else "S$slot"
-    private fun sectionLabel(text: String) = TextView(this).apply {
-        this.text = text
-        textSize = 11f
-        setPadding(0, dp(8), 0, dp(4))
-    }
-    private fun actionButton(text: String, action: () -> Unit) = Button(this).apply {
-        this.text = text
-        setOnClickListener { action() }
-    }
-    private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
-    private fun showErrorDialog(titleText: String, error: Throwable) {
-        AlertDialog.Builder(this).setTitle(titleText)
-            .setMessage(error.message ?: error.javaClass.simpleName)
-            .setPositiveButton("OK", null).show()
-    }
-
+    private fun button(label:String,action:()->Unit)=Button(this).apply { text=label; setOnClickListener { action() } }
+    private fun dp(v:Int)=(v*resources.displayMetrics.density).toInt()
+    private fun errorDialog(titleText:String,e:Throwable) { AlertDialog.Builder(this).setTitle(titleText).setMessage(e.message?:e.javaClass.simpleName).setPositiveButton("OK",null).show() }
     companion object {
-        const val EXTRA_PLAYER_KEY = "player_key"
-        private const val PLAYER_KEY = "~local_player"
+        const val EXTRA_PLAYER_KEY="player_key"
+        private const val PLAYER_KEY="~local_player"
     }
 }
