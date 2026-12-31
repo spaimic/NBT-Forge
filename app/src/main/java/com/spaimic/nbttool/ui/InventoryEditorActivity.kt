@@ -98,7 +98,7 @@ class InventoryEditorActivity : AppCompatActivity() {
             cell.addView(icon,LinearLayout.LayoutParams(dp(34),dp(34)))
             cell.addView(TextView(this).apply {
                 gravity=Gravity.CENTER; textSize=9f; maxLines=2; setTextColor(0xFFFFFFFF.toInt())
-                text=if(item==null) "${spec.label}\\n—" else "${itemName(item).substringAfter(':').take(12)}\\n×${itemCount(item)}"
+                text=if(item==null) "${spec.label}\n—" else "${itemName(item).substringAfter(':').take(12)}\n×${itemCount(item)}"
             },LinearLayout.LayoutParams(-1,dp(30)))
             grid.addView(cell,GridLayout.LayoutParams().apply {
                 width=0; height=dp(74); columnSpec=GridLayout.spec(index%cols,1f); rowSpec=GridLayout.spec(index/cols)
