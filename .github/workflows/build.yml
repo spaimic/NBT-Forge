@@ -2,6 +2,8 @@ name: Build debug APK
 
 on:
   push:
+    branches: [ main, build-257-complete-inventory-editor ]
+  pull_request:
     branches: [ main ]
   workflow_dispatch: {}   # lets you trigger it manually from the Actions tab too
 
