@@ -39,6 +39,10 @@
             android:exported="false" />
 
         <activity
+            android:name=".ui.InventoryEditorActivity"
+            android:exported="false" />
+
+        <activity
             android:name=".ui.PlayerDbActivity"
             android:exported="false" />
 
