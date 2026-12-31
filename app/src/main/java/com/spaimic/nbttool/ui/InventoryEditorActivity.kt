@@ -1,6 +1,8 @@
 package com.spaimic.nbttool.ui
 
 import android.app.AlertDialog
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.os.Bundle
 import android.text.Editable
 import android.text.TextWatcher
@@ -91,9 +93,8 @@ class InventoryEditorActivity : AppCompatActivity() {
                 setOnLongClickListener { selected=spec.id; editItem(); true }
             }
             val icon=ImageView(this).apply {
-                val key=item?.let { itemName(it).substringAfter(':').replace('-','_') }
-                val resId=key?.let { resources.getIdentifier(it,"drawable",packageName) } ?: 0
-                setImageResource(if(resId!=0) resId else R.drawable.item); scaleType=ImageView.ScaleType.FIT_CENTER
+                setImageBitmap(materialSymbolFor(item?.let { itemName(it) }))
+                scaleType=ImageView.ScaleType.FIT_CENTER
             }
             cell.addView(icon,LinearLayout.LayoutParams(dp(34),dp(34)))
             cell.addView(TextView(this).apply {
@@ -131,6 +132,58 @@ class InventoryEditorActivity : AppCompatActivity() {
             markChanged()
         }
     }
+
+    // Google Material Symbols Outlined, bundled locally for offline rendering.
+    // Sprite order: diamond, inventory_2, restaurant, shield, construction,
+    // category, eco, science, water_drop, landscape, egg, bolt, pets,
+    // texture, door_front, grass, star, local_florist, box.
+    private val materialSymbolSheet by lazy {
+        BitmapFactory.decodeResource(resources, R.drawable.material_symbols_sheet)
+    }
+    private val materialSymbolCache = mutableMapOf<Int, Bitmap>()
+
+    private fun materialSymbolFor(rawId: String?): Bitmap {
+        val id = rawId?.substringAfter(':')?.lowercase().orEmpty()
+        val symbol = when {
+            id.contains("diamond") || id.contains("emerald") || id.contains("ingot") || id.contains("_ore") -> 0
+            id.contains("chest") || id.contains("barrel") || id.contains("shulker") || id.contains("bundle") -> 1
+            id.contains("apple") || id.contains("bread") || id.contains("carrot") || id.contains("potato") ||
+                id.contains("fish") || id.contains("cooked") || id.contains("stew") || id.contains("meat") -> 2
+            id.contains("shield") || id.contains("helmet") || id.contains("chestplate") ||
+                id.contains("leggings") || id.contains("boots") -> 3
+            id.contains("pickaxe") || id.contains("shovel") || id.contains("axe") ||
+                id.contains("hoe") || id.contains("shears") -> 4
+            id.contains("sapling") || id.contains("leaves") || id.contains("log") ||
+                id.contains("wood") || id.contains("moss") || id.contains("vine") -> 6
+            id.contains("potion") || id.contains("bottle") || id.contains("experience") || id.contains("enchant") -> 7
+            id.contains("water") || id.contains("bucket") -> 8
+            id.contains("map") || id.contains("painting") || id.contains("banner") ||
+                id.contains("wool") || id.contains("concrete") || id.contains("terracotta") ||
+                id.contains("glass") || id.contains("stone") || id.contains("planks") ||
+                id.contains("brick") || id.contains("block") -> 13
+            id.contains("spawn_egg") || id.contains("lead") || id.contains("name_tag") -> 12
+            id.contains("egg") -> 10
+            id.contains("redstone") || id.contains("torch") || id.contains("lantern") || id.contains("glowstone") -> 11
+            id.contains("door") || id.contains("trapdoor") || id.contains("fence_gate") -> 14
+            id.contains("grass") || id.contains("dirt") || id.contains("sand") ||
+                id.contains("gravel") || id.contains("farmland") || id.contains("crop") -> 15
+            id.contains("star") -> 16
+            id.contains("flower") || id.contains("tulip") || id.contains("rose") || id.contains("daisy") -> 17
+            id.contains("boat") || id.contains("minecart") -> 9
+            id.contains("crate") || id.contains("box") -> 18
+            else -> 5
+        }
+        return materialSymbolCache.getOrPut(symbol) {
+            Bitmap.createBitmap(
+                materialSymbolSheet,
+                (symbol % 5) * 24,
+                (symbol / 5) * 24,
+                24,
+                24
+            )
+        }
+    }
+
     private fun itemDialog(titleText:String,initial:String,initialCount:Int,initialDamage:Int,apply:(String,Int,Int)->Unit) {
         val panel=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(dp(18),dp(4),dp(18),0) }
         val search=EditText(this).apply { hint="Search item ID"; setSingleLine(true) }
